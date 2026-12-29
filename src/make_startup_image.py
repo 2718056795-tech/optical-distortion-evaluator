@@ -30,8 +30,8 @@ def render():
     curve.moveTo(52, 68)
     curve.cubicTo(75, 67, 47, 49, 72, 47)
     p.drawPath(curve)
-    def text(x, y, value, pixels, color, bold=False, family='Source Han Serif SC'):
-        font = QFont(family)
+    def text(x, y, value, pixels, color, bold=False):
+        font = QFont('Source Han Serif SC')
         font.setPixelSize(pixels)
         font.setWeight(QFont.Weight.Bold if bold else QFont.Weight.Normal)
         font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
@@ -44,7 +44,6 @@ def render():
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(QColor('#e9edf5'))
     p.drawRoundedRect(QRectF(40, 176, 480, 5), 2.5, 2.5)
-    text(40, 217, 'V6', 15, '#7b7b85')
     p.end()
     assert image.save(str(root / 'startup_card.bmp'))
     assert image.save(str(root / 'startup_card.png'))

@@ -20,6 +20,9 @@ analysis = Analysis(
 def keep_binary(entry):
     name = Path(entry[0].replace('\\', '/'))
     basename = name.name.lower()
+    # NumPy wheels require their specifically named, bundled runtime DLL.
+    if 'numpy.libs' in name.parts:
+        return True
     if basename.startswith(('msvcp', 'vcruntime', 'libssl', 'libcrypto')):
         return False
     if basename in ('qt6network.dll', 'opengl32sw.dll', 'qtuiotouchplugin.dll'):
@@ -34,7 +37,7 @@ exe = EXE(
     analysis.scripts,
     [],
     exclude_binaries=True,
-    name='光机镜头畸变评估工具V6',
+    name='光机镜头畸变评估工具V7.4',
     debug=False,
     console=False,
     upx=False,
@@ -45,5 +48,5 @@ release = COLLECT(
     analysis.datas,
     strip=False,
     upx=False,
-    name='optical-distortion-evaluator-v6',
+    name='optical-distortion-evaluator-v7.4',
 )

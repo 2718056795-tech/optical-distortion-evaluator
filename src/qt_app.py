@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-"""光机镜头畸变评估工具 V6 — PySide6 (Qt 6) 界面。
+"""光机镜头畸变评估工具 V7.4 — PySide6 (Qt 6) 界面。
 
-与 V5 功能完全等效：导入 ZEMAX F-Tan(Theta) 畸变文本、表格行级波长、
-KPI 分级、复选框图例、悬停读数、PNG/SVG 导出。
+导入 Zemax 与 CODE V 畸变文本，支持多波长、畸变一致性、线激光分段线性误差与 PNG/SVG 导出。
 界面渲染走 Qt/DirectWrite，解决 Tk/GDI 字体观感问题。
 """
 from pathlib import Path
@@ -15,10 +14,10 @@ import math
 import hashlib
 
 from PySide6.QtCore import Qt, QTimer, QEvent, QPoint, QPointF, QSize, QCoreApplication
-from PySide6.QtGui import QFont, QFontDatabase, QFontInfo, QColor, QPainter, QPainterPath, QPen, QBrush, QPixmap, QMouseEvent
+from PySide6.QtGui import QFont, QFontDatabase, QFontInfo, QFontMetrics, QTextLayout, QColor, QPainter, QPainterPath, QPen, QBrush, QPixmap, QMouseEvent
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QDialog, QMenu, QMessageBox, QFileDialog,
-    QVBoxLayout, QHBoxLayout, QGridLayout, QFrame, QLabel, QPushButton, QLineEdit,
+    QVBoxLayout, QHBoxLayout, QGridLayout, QFrame, QLabel, QPushButton, QLineEdit, QComboBox,
     QPlainTextEdit, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QStatusBar, QScrollBar, QSizePolicy, QStyledItemDelegate, QStyleOptionViewItem, QToolTip,
 )
@@ -50,7 +49,7 @@ if _serifcjk.exists():
         pass
 if _serifcjk_bold.exists():
     font_manager.fontManager.addfont(str(_serifcjk_bold))
-# 数字、英文和中文统一使用随包提供的思源宋体。
+# 公开版统一使用随包提供的思源宋体。
 SERIF = SERIF_CJK
 SERIF_MPL = SERIF_CJK_MPL if _serifcjk.exists() else 'Microsoft YaHei UI'
 matplotlib.rcParams['font.family'] = [SERIF_MPL]
@@ -58,8 +57,8 @@ matplotlib.rcParams['axes.unicode_minus'] = False
 matplotlib.rcParams['font.weight'] = 'normal'
 matplotlib.rcParams['text.color'] = '#2d2d2b'
 
-from model import Collection, decode_text, distortion_grade, turning_grade, fit_grade  # noqa: E402
-from engine import UnitChoiceRequired
+from model import Collection, decode_text, distortion_grade, turning_grade, fit_grade, consistency_grade  # noqa: E402
+from engine import LINE_LASER_LIMIT_PX, UnitChoiceRequired, evaluate_line_laser, evaluate_plot_consistency
 
 HERE = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 if getattr(sys, 'frozen', False):
@@ -71,13 +70,19 @@ COLORS = ['#007aff', '#ff9500', '#00a68a', '#af52de', '#e84b76', '#5c8b34', '#32
 BG = '#f5f5f7'
 INK = '#2d2d2b'
 MUTED = '#7b7b85'
+KPI_SOURCE_INK = '#5e606a'
+CONSISTENCY_TOOLTIP_STYLE = (
+    f'QToolTip{{color:{INK};background-color:#fbfbfd;border:1px solid #d8dce6;'
+    'border-radius:7px;padding:7px 10px;font-size:14px;}'
+)
 TEAL = '#007aff'
+VERSION = 'V7.4'
 
 
-def ui_font(family=SERIF_CJK, pixels=16, weight=QFont.Weight.Normal):
+def ui_font(pixels=16, weight=QFont.Weight.Normal):
     """Match browser text with explicit size, weight and smooth outline rendering."""
     f = QFont()
-    f.setFamilies([family, SERIF_CJK, 'Microsoft YaHei UI'])
+    f.setFamilies([SERIF_CJK, 'Microsoft YaHei UI'])
     f.setPixelSize(pixels)
     f.setWeight(weight)
     # Default hinting snaps CJK serifs to hard pixel edges at 1x scaling.
@@ -110,11 +115,15 @@ def wave_nm(w):
 USAGE_TEXT = (
     '数据导入：在 ZEMAX 中打开「分析 → 像差分析 → 场曲/畸变 → 文本」，畸变类型选择 F-Tan(Theta)；'
     '复制文本后点「粘贴 TXT 文本」，或通过「选择 TXT 文件」自动填入文本；填写图例备注后点击「解析并加入」。\n\n'
+    'CODE V：可导入 Field Curves (FIE) 畸变报告，自动按 POSITION 分组并保留波长，也支持直接粘贴八列数据行。仅粘贴数据行时，若末列没有单位标注，导入会提示确认。\n\n'
     '图例备注：导入时必须填写；单击表格行可高亮对应曲线并加粗，再点一次取消；'
     '双击表格行名称即可修改图例备注；右侧图例仅用于单击显示 / 隐藏曲线。\n\n'
     '显示控制：点击图例前的复选框勾选 / 取消勾选，即可显示 / 隐藏对应曲线；'
     '单击表格序号列可切换该条数据的显示；「视图 → 全部显示」一键恢复所有曲线。\n\n'
     '多波长：每个设计的波长可以不同——在表格「波长」列直接点选（单位 nm）；超过 6 个波长时为弹出菜单。\n\n'
+    '畸变一致性：导入后自动比较全部数据，每行采用表格里当前选中的波长。'
+    '右侧叠加图会标出原始畸变曲线横向相差最大的那条线。\n\n'
+    '线激光分段线性误差：导入 TXT 后打开顶栏入口，选择数据和波长。分段宽度和对应像素数可修改。\n\n'
     '图片导出：「文件」菜单可将当前叠加图保存为 PNG 或 SVG。'
 )
 
@@ -185,9 +194,9 @@ class MiniSegmented(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(QColor('#eaeaef')))
         p.drawRoundedRect(0, 0, w, h, min(h / 2, 13), min(h / 2, 13))
-        f = ui_font(SERIF, 16)
+        f = ui_font(16)
         f.setWeight(QFont.Weight.Bold)
-        fm_num = ui_font(SERIF, 16)
+        fm_num = ui_font(16)
         for idx, v in enumerate(self.values):
             x = (idx % self.columns) * self.SEG_W + 1
             y = (idx // self.columns) * self.SEG_H + 1
@@ -266,18 +275,18 @@ class RenameDialog(QDialog):
         lay.setContentsMargins(24, 20, 24, 18)
         title = QLabel('图例备注')
         title.setStyleSheet('border:none;background:transparent;')
-        f = ui_font(SERIF_CJK, 17)
+        f = ui_font(17)
         f.setWeight(QFont.Weight.Bold)
         title.setFont(f)
         lay.addWidget(title)
         hint = QLabel('例如：300 mm、600 mm、2000 mm')
         hint.setStyleSheet('border:none;background:transparent;')
-        hint.setFont(ui_font(SERIF_CJK, 16))
+        hint.setFont(ui_font(16))
         hint.setStyleSheet(f'border:none;background:transparent;color:{INK};')
         lay.addWidget(hint)
         lay.addSpacing(12)
         self.entry = QLineEdit('' if current == '双击输入' else current)
-        self.entry.setFont(ui_font(SERIF, 16))
+        self.entry.setFont(ui_font(16))
         self.entry.setStyleSheet(
             'QLineEdit{background:white;color:#2d2d2b;border:1px solid #d8d8de;border-radius:6px;'
             'padding:6px 8px;}'
@@ -352,11 +361,11 @@ class PasteDialog(QDialog):
         lay.setContentsMargins(18, 16, 18, 16)
         top = QHBoxLayout()
         lbl = QLabel('图例备注')
-        lbl.setFont(ui_font(SERIF_CJK, 16))
+        lbl.setFont(ui_font(16))
         top.addWidget(lbl)
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText('必填，例如 300mm')
-        self.name_edit.setFont(ui_font(SERIF, 16))
+        self.name_edit.setFont(ui_font(16))
         self.name_edit.setStyleSheet(
             'QLineEdit{background:white;border:1px solid #e5e5ea;border-radius:6px;padding:5px 8px;}'
             f'QLineEdit:focus{{border:1px solid {TEAL};}}')
@@ -365,16 +374,17 @@ class PasteDialog(QDialog):
         top.addSpacing(12)
         hint = QLabel('必填')
         hint.setStyleSheet(f'color:{INK};border:none;background:transparent;')
-        hint.setFont(ui_font(SERIF_CJK, 16))
+        hint.setFont(ui_font(16))
         top.addWidget(hint)
         top.addStretch(1)
         lay.addLayout(top)
         self.text_edit = QPlainTextEdit()
         self.text_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.text_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.text_edit.setFont(ui_font(16))
         self.text_edit.setStyleSheet(
             'QPlainTextEdit{background:white;border:1px solid #e5e5ea;border-radius:8px;'
-            'padding:8px;font-family:Consolas;font-size:16px;}'
+            'padding:8px;}'
             'QScrollBar:horizontal{background:#fbfbfc;height:12px;border:none;}'
             'QScrollBar::handle:horizontal{background:#c3cad2;border-radius:6px;min-width:30px;}'
             'QScrollBar::handle:horizontal:hover{background:#a9b2bc;}'
@@ -500,7 +510,7 @@ class HelpDialog(QDialog):
         bl.setContentsMargins(16, 16, 16, 16)
         text = QLabel(USAGE_TEXT)
         text.setWordWrap(True)
-        text.setFont(ui_font(SERIF_CJK, 16))
+        text.setFont(ui_font(16))
         text.setStyleSheet('background:transparent;border:none;')
         bl.addWidget(text)
         lay.addWidget(box, 1)
@@ -519,9 +529,10 @@ class GradeTable(QFrame):
     _ROW_H = 32
     _GREEN, _YELLOW, _RED = '#087647', '#9b6800', '#bc302b'
     _HAIR = '#e5e5ea'
-    _TIERS = [('较好', '#f0f7f2', _GREEN, [('≤', '0.5%'), ('≤', '1'), ('≤', '5%')]),
-              ('需关注', '#fbf5e8', _YELLOW, [('', '0.5%~1%'), ('', '2'), ('', '5%~10%')]),
-              ('较差', '#fbf0f0', _RED, [('>', '1%'), ('>', '2'), ('>', '10%')])]
+    _HEADINGS = ('档位', '畸变', '拐点个数', '拟合偏差', '畸变一致性')
+    _TIERS = [('较好', '#f0f7f2', _GREEN, [('≤', '0.5%'), ('≤', '1'), ('≤', '5%'), ('≤', '0.30%')]),
+              ('需关注', '#fbf5e8', _YELLOW, [('', '0.5%~1%'), ('', '2'), ('', '5%~10%'), ('', '0.30%~0.51%')]),
+              ('较差', '#fbf0f0', _RED, [('>', '1%'), ('>', '2'), ('>', '10%'), ('>', '0.51%')])]
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -534,16 +545,17 @@ class GradeTable(QFrame):
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(0)
         grid.setColumnMinimumWidth(0, 72)
-        for c in (1, 2, 3):
+        for c in range(1, len(self._HEADINGS)):
             grid.setColumnStretch(c, 1)
             grid.setColumnMinimumWidth(c, 74)
-        for c, htext in enumerate(('档位', '畸变', '拐点个数', '拟合偏差')):
+        for c, htext in enumerate(self._HEADINGS):
             lbl = QLabel(htext)
             lbl.setObjectName('grade_heading')
             lbl.setFixedHeight(self._ROW_H)
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setStyleSheet(f'background:transparent;border:none;color:#2d2d2b;padding:2px 10px;')
-            lbl.setFont(ui_font(SERIF_CJK, 16, QFont.Weight.Medium))
+            weight = QFont.Weight.Normal if htext == '畸变一致性' else QFont.Weight.Medium
+            lbl.setFont(ui_font(16, weight))
             grid.addWidget(lbl, 0, c)
         for r, (grade, tint, color, cells) in enumerate(self._TIERS):
             row = 1 + r * 2
@@ -551,12 +563,12 @@ class GradeTable(QFrame):
                 hair = QFrame()
                 hair.setStyleSheet('background:#e5e5ea;border:none;')
                 hair.setFixedHeight(1)
-                grid.addWidget(hair, row - 1, 0, 1, 4)
+                grid.addWidget(hair, row - 1, 0, 1, len(self._HEADINGS))
             g = QLabel(grade)
             g.setFixedHeight(self._ROW_H)
             g.setAlignment(Qt.AlignmentFlag.AlignCenter)
             g.setStyleSheet(f'background:transparent;border:none;color:{color};padding:3px 10px;')
-            f = ui_font(SERIF_CJK, 16)
+            f = ui_font(16)
             f.setWeight(QFont.Weight.Bold)
             g.setFont(f)
             grid.addWidget(g, row, 0)
@@ -572,11 +584,11 @@ class GradeTable(QFrame):
                 if op:
                     o = QLabel(op)
                     o.setStyleSheet(f'background:transparent;border:none;color:{color};')
-                    o.setFont(ui_font(SERIF_CJK, 16))
+                    o.setFont(ui_font(16))
                     h.addWidget(o)
                 n = QLabel(num)
                 n.setStyleSheet(f'background:transparent;border:none;color:{color};')
-                n.setFont(ui_font(SERIF, 16))
+                n.setFont(ui_font(16))
                 h.addWidget(n)
                 h.addStretch(1)
                 grid.addWidget(cell, row, c)
@@ -603,6 +615,195 @@ class DataRowDelegate(QStyledItemDelegate):
         super().paint(painter, option, index)
 
 
+class KpiValue(QWidget):
+    def __init__(self, number, grade):
+        super().__init__()
+        self.setFixedHeight(52)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        row.addStretch(1)
+        row.addWidget(number)
+        row.addSpacing(8)
+        row.addWidget(grade)
+        row.addStretch(1)
+
+
+class KpiSourceLabel(QLabel):
+    def paintEvent(self, event):
+        area = self.contentsRect()
+        metrics = self.fontMetrics()
+        if metrics.horizontalAdvance(self.text()) <= area.width():
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        painter.setFont(self.font())
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        painter.drawText(area, self.alignment(), metrics.elidedText(
+            self.text(), Qt.TextElideMode.ElideRight, area.width()))
+
+class LineLaserDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle('线激光分段线性误差')
+        self.setMinimumWidth(720)
+        self.setStyleSheet(
+            f'QDialog{{background:{BG};}}'
+            'QComboBox,QLineEdit{background:white;border:1px solid #d9dbe2;'
+            'border-radius:8px;padding:5px 9px;min-height:22px;color:#2d2d2b;}'
+            'QComboBox:focus,QLineEdit:focus{border-color:#007aff;}'
+            'QFrame#lineLaserMetric{background:white;border:1px solid #e5e5ea;border-radius:12px;}'
+        )
+        self.datasets = parent.model.items
+        self.active_wave = parent.wave
+        self.evaluation = None
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 18)
+        root.setSpacing(16)
+
+        fields = QGridLayout()
+        fields.setHorizontalSpacing(14)
+        fields.setVerticalSpacing(9)
+        self.dataset = QComboBox()
+        self.dataset.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.dataset.setMinimumContentsLength(16)
+        self.wavelength = QComboBox()
+        self.field_step = QLineEdit(parent.line_laser_settings[0])
+        self.pixel_count = QLineEdit(parent.line_laser_settings[1])
+        for label, editor, row, column in (
+            ('数据', self.dataset, 0, 0),
+            ('波长', self.wavelength, 0, 2),
+            ('分段宽度', self.field_step, 1, 0),
+            ('每段对应像素', self.pixel_count, 1, 2),
+        ):
+            field_label = QLabel(label)
+            field_label.setBuddy(editor)
+            fields.addWidget(field_label, row, column)
+            fields.addWidget(editor, row, column + 1)
+        fields.setColumnStretch(1, 3)
+        fields.setColumnStretch(3, 2)
+        root.addLayout(fields)
+
+        metrics = QHBoxLayout()
+        metrics.setSpacing(10)
+
+        def metric(title):
+            card = QFrame()
+            card.setObjectName('lineLaserMetric')
+            stack = QVBoxLayout(card)
+            stack.setContentsMargins(10, 11, 10, 11)
+            stack.setSpacing(4)
+            heading = QLabel(title)
+            heading.setFont(ui_font(14))
+            heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            heading.setStyleSheet(f'color:{KPI_SOURCE_INK};')
+            value = QLabel('—')
+            value.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            value.setFont(ui_font(21))
+            stack.addWidget(heading)
+            stack.addWidget(value)
+            metrics.addWidget(card, 1)
+            return value
+
+        self.distortion_error = metric('最大偏差（百分点）')
+        self.interval = metric('对应视场区间')
+        self.pixel_error = metric('最大像素误差（px）')
+        root.addLayout(metrics)
+
+        bottom = QHBoxLayout()
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        bottom.addWidget(self.status, 1)
+        close = parent._mac_button('关闭')
+        close.clicked.connect(self.accept)
+        bottom.addWidget(close, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(bottom)
+
+        selected = 0
+        for index, dataset in enumerate(self.datasets):
+            self.dataset.addItem(dataset.name)
+            if dataset.id == parent._selected_id:
+                selected = index
+        self.dataset.setCurrentIndex(selected)
+        self.dataset.setEnabled(bool(self.datasets))
+        self.wavelength.setEnabled(bool(self.datasets))
+        self.dataset.currentIndexChanged.connect(self._select_dataset)
+        self.wavelength.currentIndexChanged.connect(self._update_metrics)
+        self.field_step.textChanged.connect(self._update_metrics)
+        self.pixel_count.textChanged.connect(self._update_metrics)
+        self._select_dataset(selected if self.datasets else -1)
+
+    def _select_dataset(self, index):
+        self.wavelength.blockSignals(True)
+        self.wavelength.clear()
+        if index >= 0:
+            dataset = self.datasets[index]
+            self.dataset.setToolTip(dataset.name)
+            for wave in dataset.own_waves():
+                name = wave_nm(wave)
+                self.wavelength.addItem(f'{name} nm' if name != wave else name, wave)
+            self.wavelength.setCurrentIndex(self.wavelength.findData(dataset.effective_wave(self.active_wave)))
+        self.wavelength.blockSignals(False)
+        self._update_metrics()
+
+    @staticmethod
+    def _interval_text(bounds):
+        def field(value):
+            integer, _, fractional = f'{value:.8f}'.partition('.')
+            return f"{integer}.{fractional.rstrip('0').ljust(2, '0')}"
+        return '–'.join(map(field, bounds))
+
+    def _update_metrics(self):
+        self.evaluation = None
+        for label in (self.distortion_error, self.interval, self.pixel_error):
+            label.setText('—')
+            label.setToolTip('')
+        self.status.setStyleSheet(f'color:{KPI_SOURCE_INK};')
+        index = self.dataset.currentIndex()
+        wave = self.wavelength.currentData()
+        if index < 0 or wave is None:
+            self.status.setText('请先在主界面导入 TXT。')
+            return
+        try:
+            field_step = float(self.field_step.text())
+            pixel_count = float(self.pixel_count.text())
+        except ValueError:
+            self.status.setText('请输入分段宽度和每段对应的像素数。')
+            return
+        try:
+            result = evaluate_line_laser(self.datasets[index].curves[wave], field_step, pixel_count)
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        self.evaluation = result
+        self.distortion_error.setText(f"{result['max_error_pp']:.7g}")
+        self.distortion_error.setToolTip(f"位置 ρ = {result['pp_rho']:.8g}")
+        self.interval.setText(self._interval_text(result['pp_interval']))
+        pixels = result['max_error_px']
+        pixel_text = f'{pixels:.7g}'
+        if not result['passed'] and float(pixel_text) <= LINE_LASER_LIMIT_PX:
+            pixel_text = f'>{LINE_LASER_LIMIT_PX:g}'
+        self.pixel_error.setText(pixel_text)
+        pixel_interval = self._interval_text(result['px_interval'])
+        self.pixel_error.setToolTip(f"{pixels:.15g} px · 视场 {pixel_interval} · 位置 ρ = {result['px_rho']:.8g}")
+
+        limit = f'标准 ≤ {LINE_LASER_LIMIT_PX:g} px'
+        if not result['passed']:
+            verdict, color = '超限', '#c52625'
+        elif result['sampled_segments'] < result['segments']:
+            verdict, color = '采样不足', '#996400'
+        else:
+            verdict, color = '合格', '#007a53'
+        status = f'{verdict} · {limit}'
+        if result['px_interval'] != result['pp_interval']:
+            status += f' · 像素误差对应区间 {pixel_interval}'
+        if result['sampled_segments'] < result['segments']:
+            status += f" · 已检查 {result['sampled_segments']}/{result['segments']} 段"
+        self.status.setText(status)
+        self.status.setStyleSheet(f'color:{color};')
+
+
 # ---------- 主窗口 ----------
 
 class App(QMainWindow):
@@ -627,13 +828,20 @@ class App(QMainWindow):
                            'QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}'
                            'QScrollBar:horizontal{height:0;}')
         self.model = Collection()
+        self.line_laser_settings = ('0.02', '40')
         self.wave = ''  # 全局波长（顶部选择器已按需求移除；行级覆盖优先）
         self._hover_id = None
         self._selected_id = None
+        self.consistency_selection = {}
+        self.consistency_result = None
+        self.consistency_marker = None
+        self.consistency_error = ''
         self._chart_lines = []
         self._legend_toggle = []
         self._last_legend_mouseevent = None
         self._resize_pending = False
+        self._kpi_labels = []
+        self._kpi_font_area = None
         self._build()
 
     # ===== 构建界面 =====
@@ -652,7 +860,7 @@ class App(QMainWindow):
         return btn
 
     def _build(self):
-        cjk_b = lambda sz: ui_font(SERIF_CJK, round(sz * 4 / 3), QFont.Weight.Bold)
+        cjk_b = lambda sz: ui_font(round(sz * 4 / 3), QFont.Weight.Bold)
         # --- 菜单栏 ---
         bar = self.menuBar()
         m_file = bar.addMenu('文件')
@@ -699,6 +907,9 @@ class App(QMainWindow):
                             'QPushButton:pressed{background:#c6d8f3;}')
         sample.clicked.connect(self.load_sample)
         actions.addWidget(sample)
+        self.line_laser_button = self._mac_button('线激光分段线性误差')
+        self.line_laser_button.clicked.connect(self.open_line_laser)
+        actions.addWidget(self.line_laser_button)
         actions.addStretch(1)
         root.addLayout(actions)
 
@@ -711,9 +922,10 @@ class App(QMainWindow):
         bl.setContentsMargins(26, 6, 20, 10)
         bl.setSpacing(0)
         left = QVBoxLayout()
+        left.setContentsMargins(9, 0, 9, 0)
         left.setSpacing(0)
         self.kpi_scope = QLabel('全部数据 · 各项最差')
-        self.kpi_scope.setFont(ui_font(SERIF_CJK, 16))
+        self.kpi_scope.setFont(ui_font(16))
         self.kpi_scope.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.kpi_scope.setStyleSheet(f'color:{INK};border:none;background:transparent;')
         left.addWidget(self.kpi_scope)
@@ -723,44 +935,45 @@ class App(QMainWindow):
 
         def kpi_block(text):
             blk = QVBoxLayout()
+            blk.setContentsMargins(0, 0, 0, 0)
             blk.setSpacing(0)
             t = QLabel(text)
             t.setObjectName('kpi_heading')
             t.setAlignment(Qt.AlignmentFlag.AlignCenter)
             t.setFont(cjk_b(15))
+            t.setFixedHeight(30)
             t.setStyleSheet(f'color:{INK};border:none;background:transparent;')
             blk.addWidget(t)
-            row = QHBoxLayout()
-            row.setSpacing(0)
-            row.setContentsMargins(0, 6, 0, 0)
             num = QLabel('—')
-            num.setFont(ui_font(SERIF, 36))
+            num.setFont(ui_font(36))
             num.setStyleSheet(f'color:{INK};border:none;background:transparent;')
             num.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             num.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
             grd = QLabel('')
-            grd.setFont(ui_font(SERIF_CJK, 28, QFont.Weight.Bold))
+            grd.setFont(ui_font(28, QFont.Weight.Bold))
             grd.setStyleSheet(f'color:{INK};border:none;background:transparent;')
             grd.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             grd.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-            row.addStretch(1)
-            row.addWidget(num)
-            row.addSpacing(8)
-            row.addWidget(grd)
-            row.addStretch(1)
-            blk.addLayout(row)
-            source = QLabel('')
+            self._kpi_labels.append((num, grd))
+            blk.addWidget(KpiValue(num, grd))
+            blk.addSpacing(4)
+            source = KpiSourceLabel('')
             source.setObjectName('kpi_source')
-            source.setFont(ui_font(SERIF_CJK, 16))
+            source.setTextFormat(Qt.TextFormat.PlainText)
+            source.setFont(ui_font(17))
             source.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            source.setFixedHeight(24)
+            chinese_font = QFont(SERIF_CJK)
+            chinese_font.setPixelSize(17)
+            source.setFixedHeight(max(QFontMetrics(source.font()).height(),
+                                      QFontMetrics(chinese_font).height()) + 8)
+            source.setContentsMargins(0, 0, 0, 2)
             source.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            source.setStyleSheet(f'color:{MUTED};border:none;background:transparent;')
+            source.setStyleSheet(f'color:{KPI_SOURCE_INK};border:none;background:transparent;')
             blk.addWidget(source)
             wrap = QWidget()
             wrap.setStyleSheet('border:none;background:transparent;')
             wrap.setLayout(blk)
-            wrap.setMinimumSize(230, 100)
+            wrap.setMinimumHeight(blk.minimumSize().height())
             wrap.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             return wrap, num, grd, source
 
@@ -780,12 +993,25 @@ class App(QMainWindow):
         kpi_row.addWidget(sep2)
         w3, self.fit_label, self.fit_grade, self.fit_source = kpi_block('拟合偏差')
         kpi_row.addWidget(w3, 1)
+        sep3 = QFrame()
+        sep3.setFixedWidth(1)
+        sep3.setStyleSheet('background:#ececf1;border:none;')
+        sep3.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        kpi_row.addWidget(sep3)
+        w4, self.consistency_label, self.consistency_grade, self.consistency_source = kpi_block('畸变一致性')
+        self.consistency_label.setObjectName('consistency_value')
+        self.consistency_source.setObjectName('consistency_source')
+        self._set_label_color(self.consistency_label, INK)
+        self._set_label_color(self.consistency_source, KPI_SOURCE_INK)
+        kpi_row.addWidget(w4, 1)
         left.addLayout(kpi_row)
         left.addStretch(1)
         left_wrap = QWidget()
         left_wrap.setStyleSheet('border:none;background:transparent;')
         left_wrap.setLayout(left)
         left_wrap.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._kpi_font_area = left_wrap
+        left_wrap.installEventFilter(self)
         bl.addWidget(left_wrap, 1)
         bl.addWidget(GradeTable())
         root.addWidget(band)
@@ -831,11 +1057,12 @@ class App(QMainWindow):
             'QHeaderView::section{background:#f8f8fb;color:#2d2d2b;border:none;'
             'padding:7px;font-size:16px;font-weight:normal;}'
             'QTableWidget#data_table::item{border:none;}')
+        header = self.table.horizontalHeader()
+        header.setMinimumSectionSize(min(width for _, width in self.COLS))
         for c, (text, width) in enumerate(self.COLS):
             item = QTableWidgetItem(text)
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.table.setHorizontalHeaderItem(c, item)
-            header = self.table.horizontalHeader()
             if c == 1:
                 header.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
             else:
@@ -865,17 +1092,17 @@ class App(QMainWindow):
         readouts = QHBoxLayout()
         readouts.setSpacing(0)
         hx = QLabel('畸变')
-        hx.setFont(ui_font(SERIF_CJK, 16))
+        hx.setFont(ui_font(16))
         hx.setStyleSheet(f'color:{INK};border:none;background:transparent;')
         self.hover_x = QLabel('—')
-        self.hover_x.setFont(ui_font(SERIF, 16))
+        self.hover_x.setFont(ui_font(16))
         self.hover_x.setFixedWidth(88)
         self.hover_x.setStyleSheet(f'color:{INK};border:none;background:transparent;')
         hy = QLabel('归一化半径')
-        hy.setFont(ui_font(SERIF_CJK, 16))
+        hy.setFont(ui_font(16))
         hy.setStyleSheet(f'color:{INK};border:none;background:transparent;')
         self.hover_y = QLabel('—')
-        self.hover_y.setFont(ui_font(SERIF, 16))
+        self.hover_y.setFont(ui_font(16))
         self.hover_y.setFixedWidth(88)
         self.hover_y.setStyleSheet(f'color:{INK};border:none;background:transparent;')
         readouts.addWidget(hx)
@@ -918,20 +1145,40 @@ class App(QMainWindow):
         # --- 状态栏 ---
         status = QStatusBar()
         self.setStatusBar(status)
-        ver = QLabel('V6')
-        ver.setFont(ui_font(SERIF, 16))
+        ver = QLabel(VERSION)
+        ver.setFont(ui_font(16))
         ver.setStyleSheet('color:#2d2d2b;border:none;background:transparent;')
         status.addPermanentWidget(ver)
 
     def _about(self):
-        QMessageBox.about(self, '关于', '光机镜头畸变评估工具 V6\n\n'
-                          '导入 ZEMAX F-Tan(Theta) 畸变文本，评估最大畸变、拐点与拟合偏差。\n'
+        QMessageBox.about(self, '关于', f'光机镜头畸变评估工具 {VERSION}\n\n'
+                          '导入 Zemax 和 CODE V 畸变文本，评估最大畸变、拐点、拟合偏差、畸变一致性和线激光分段线性误差。\n'
                           '界面框架：Qt 6 (PySide6)。')
 
-    # ===== 事件过滤（表格悬停 + 画布尺寸变化） =====
+    def _fit_kpi_fonts(self, width):
+        number_font = ui_font(36)
+        grade_font = ui_font(28, QFont.Weight.Bold)
+        numeric, grading = QFontMetrics(number_font), QFontMetrics(grade_font)
+        # Reserve space for the longest normal readouts so selection never changes type size.
+        examples = (('99.99999%', '（超过 1%）'), ('200000', '（超过 2 个）'),
+                    ('999.9%', '（需关注）'), ('99.99999%', '（需关注）'))
+        needed = max(numeric.horizontalAdvance(number) + grading.horizontalAdvance(grade)
+                     for number, grade in examples)
+        column_width = (width - len(self._kpi_labels) + 1) // len(self._kpi_labels)
+        scale = min(1, max(0.25, (column_width - 18) / needed))
+        number_font.setPixelSize(int(36 * scale))
+        grade_font.setPixelSize(int(28 * scale))
+        for number, grade in self._kpi_labels:
+            number.setFont(number_font)
+            grade.setFont(grade_font)
+
+    # ===== 事件过滤（表格悬停 + 字号和画布的尺寸变化） =====
 
     def eventFilter(self, obj, event):
-        if obj is self.table.viewport():
+        if obj is self._kpi_font_area:
+            if event.type() == QEvent.Type.Resize:
+                self._fit_kpi_fonts(event.size().width())
+        elif obj is self.table.viewport():
             if event.type() == QEvent.Type.MouseMove:
                 row = self.table.rowAt(int(event.position().y()))
                 ident = self.model.items[row].id if 0 <= row < len(self.model.items) else None
@@ -992,6 +1239,13 @@ class App(QMainWindow):
     def open_paste(self):
         PasteDialog(self).exec()
 
+    def open_line_laser(self):
+        dialog = LineLaserDialog(self)
+        dialog.exec()
+        if dialog.evaluation is not None:
+            self.line_laser_settings = (dialog.field_step.text(), dialog.pixel_count.text())
+        dialog.deleteLater()
+
     def show_help(self):
         HelpDialog(self).exec()
 
@@ -1018,8 +1272,93 @@ class App(QMainWindow):
 
     def _set_label_color(self, label, hexcolor):
         f = label.font()
-        label.setStyleSheet(f'color:{hexcolor};border:none;background:transparent;')
+        text_style = f'color:{hexcolor};border:none;background:transparent;'
+        if label in (self.consistency_label, self.consistency_source):
+            label.setStyleSheet(f'QLabel#{label.objectName()}{{{text_style}}}' + CONSISTENCY_TOOLTIP_STYLE)
+        else:
+            label.setStyleSheet(text_style)
         label.setFont(f)
+
+    def _refresh_consistency(self):
+        datasets = self.model.items
+        waves = [dataset.effective_wave(self.wave) for dataset in datasets]
+        selection = {'ids': [dataset.id for dataset in datasets], 'waves': waves}
+        if selection == self.consistency_selection:
+            return
+
+        self.consistency_selection = selection
+        self.consistency_result = None
+        self.consistency_error = ''
+        if len(datasets) >= 2 and all(waves):
+            try:
+                self.consistency_result, _ = evaluate_plot_consistency(
+                    dataset.result(wave)['samples'] for dataset, wave in zip(datasets, waves))
+            except ValueError as exc:
+                self.consistency_error = str(exc)
+
+    def _update_consistency_marker(self):
+        result = self.consistency_result
+        marker = self.consistency_marker
+        if result is None:
+            if marker is not None:
+                marker.remove()
+                self.consistency_marker = None
+            return
+
+        selection = self.consistency_selection
+        visible = {dataset.id: dataset.effective_wave(self.wave)
+                   for dataset, design, _, _ in self._chart_lines if design.get_visible()}
+        if any(visible.get(ident) != wave for ident, wave in zip(selection['ids'], selection['waves'])):
+            if marker is not None:
+                marker.set_data([], [])
+                marker.set_visible(False)
+            return
+        if marker is None:
+            marker = Line2D([], [], color='#25282e', linestyle='--', linewidth=1.4,
+                            marker='o', markersize=5, markerfacecolor='white',
+                            zorder=10, label='_nolegend_')
+            self.ax.add_artist(marker)
+            self.consistency_marker = marker
+        values = result['values_pct']
+        marker.set_data([values[result['min_index']], values[result['max_index']]],
+                        [result['r'], result['r']])
+        marker.set_visible(True)
+
+    def _update_consistency_kpi(self):
+        names_by_id = {dataset.id: dataset.name for dataset in self.model.items}
+        selection = self.consistency_selection
+        if self.consistency_result is not None and not set(selection['ids']).issubset(names_by_id):
+            self.consistency_result = None
+            self.consistency_selection = {}
+        result = self.consistency_result
+        if result is None:
+            self.consistency_label.setText('—')
+            self.consistency_grade.setText('')
+            self.consistency_source.setText('无法比较' if self.consistency_error else '')
+            self.consistency_source.setToolTip(self.consistency_error)
+            self.consistency_label.setToolTip('')
+            self._set_label_color(self.consistency_label, INK)
+            return
+
+        value = result['spread_pp']
+        _, grade, color, _ = consistency_grade(value)
+        names = [names_by_id[ident] for ident in selection['ids']]
+        minimum, maximum = result['min_index'], result['max_index']
+        details = [f'最大差异 {value:.8g} 个百分点',
+                   f"出现位置 r = {result['r']:.8f}",
+                   f"共同覆盖 {result['overlap'][0]:.8f}–{result['overlap'][1]:.8f}"]
+        waves = [wave_nm(wave) for wave in selection['waves']]
+        for name, wave, distortion in zip(names, waves, result['values_pct']):
+            wavelength = f'{wave} nm' if wave and wave != '未标注波长' else '未标注波长'
+            details.append(f'{name} · {wavelength}   {distortion:+.6f}%')
+        tooltip = '\n'.join(details)
+        self.consistency_label.setText(f'{value:.5f}%')
+        self.consistency_grade.setText(f'（{grade}）')
+        self.consistency_source.setText(f'{names[minimum]} 与 {names[maximum]}')
+        self.consistency_source.setToolTip(tooltip)
+        self.consistency_label.setToolTip(tooltip)
+        self._set_label_color(self.consistency_label, color)
+        self._set_label_color(self.consistency_grade, color)
 
     def _update_kpi(self):
         # Overview: each metric has its own worst source. Selected rows stay unified.
@@ -1046,11 +1385,9 @@ class App(QMainWindow):
         def show(row, value_fn, format_fn, grader, number, grade, source):
             value = value_fn(row[2]) if row is not None else None
             if row is not None:
-                name = row[0].name.strip()
-                distance = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(?:mm)?', name, re.I)
-                name = distance.group(1) + 'mm' if distance else name
+                name = row[0].name
                 source.setText('来源：' + name)
-                source.setToolTip(row[0].name)
+                source.setToolTip(name)
             else:
                 source.setText('' if not rows else '来源：—')
                 source.setToolTip('')
@@ -1073,6 +1410,7 @@ class App(QMainWindow):
              self.turn_label, self.turn_grade, self.turn_source)
         show(worst_fit, lambda r: r['relative_error'], lambda v: f'{v:.1f}%', fit_grade,
              self.fit_label, self.fit_grade, self.fit_source)
+        self._update_consistency_kpi()
 
     # ===== 表格刷新 =====
 
@@ -1084,10 +1422,11 @@ class App(QMainWindow):
         return 'white'
 
     def refresh(self):
+        self._refresh_consistency()
         wave = self.wave
         self.table.setRowCount(len(self.model.items))
-        f_num = ui_font(SERIF, 16)
-        f_cjk = ui_font(SERIF_CJK, 16)
+        f_num = ui_font(16)
+        f_cjk = ui_font(16)
         f_cjk.setWeight(QFont.Weight.Normal)
         wave_width = self.COLS[2][1]
         for i, d in enumerate(self.model.items):
@@ -1119,7 +1458,10 @@ class App(QMainWindow):
                 current = d.effective_wave(wave)
                 if len(values) == 1:
                     self.table.removeCellWidget(i, 2)
-                    item(2, wave_nm(current) or '—', f_num, normal)
+                    if current == '未标注波长':
+                        item(2, '未标注', f_cjk, normal).setToolTip(current)
+                    else:
+                        item(2, wave_nm(current) or '—', f_num, normal)
                 elif len(values) > 6:
                     self.table.takeItem(i, 2)
                     lbl = ClickLabel(f'{wave_nm(current)} ⌄')
@@ -1178,6 +1520,7 @@ class App(QMainWindow):
         elif cell is not None:
             cell.findChild(MiniSegmented).set_state(d.own_waves(), w)
         self._update_row_metrics(row, d, result)
+        self._refresh_consistency()
         self._update_kpi()
         for dataset, design, fit, markers in self._chart_lines:
             if dataset is not d:
@@ -1195,6 +1538,7 @@ class App(QMainWindow):
                     markers.append(self.ax.scatter(*xy, s=52, facecolor='white',
                         edgecolor=design.get_color(), linewidth=1.5,
                         visible=design.get_visible(), zorder=7 if ident == self._selected_id else 4))
+            self._update_consistency_marker()
             self.ax.relim()
             self.ax.autoscale_view(scalex=True, scaley=False)
             self._reset_hover_readout()
@@ -1337,6 +1681,8 @@ class App(QMainWindow):
                 for artist in (fit, design, *markers):
                     self.ax.draw_artist(artist)
                 break
+        if self.consistency_marker is not None and self.consistency_marker.get_visible():
+            self.ax.draw_artist(self.consistency_marker)
         self.mpl_canvas.blit(self.ax.bbox)
 
     def _paint_curve_change(self):
@@ -1414,6 +1760,7 @@ class App(QMainWindow):
             self._reset_hover_readout()
         if getattr(self, 'ax', None) is not None:
             self._make_legend(self.ax)
+        self._update_consistency_marker()
         self.mpl_canvas.draw_idle()
 
     def on_legend_scroll(self, event):
@@ -1480,6 +1827,7 @@ class App(QMainWindow):
         self._apply_line_styles()
         if getattr(self, 'ax', None) is not None:
             self._make_legend(self.ax)
+        self._update_consistency_marker()
         self.mpl_canvas.draw_idle()
 
     def _make_legend(self, ax):
@@ -1572,6 +1920,7 @@ class App(QMainWindow):
         self._reset_hover_readout()
         fig = self.fig
         fig.clear()
+        self.consistency_marker = None
         self.ax = ax = fig.add_subplot(111)
         ax.set_facecolor('white')
         results = [(d, w, r) for d, w, r in self.row_results(self.wave)]
@@ -1641,6 +1990,7 @@ class App(QMainWindow):
         self._chart_lines = [(d, dl, fl, scs) for (d, _, _), dl, fl, scs in
                              zip(results, design_lines, fit_lines, scatter_lines)]
         self._apply_line_styles()
+        self._update_consistency_marker()
         fig.tight_layout()
         # 量出图例实际像素宽度，坐标轴右缘精确让到图例左侧，始终紧贴
         right_px = self._legend_left - 14 * self.mpl_canvas.device_pixel_ratio
@@ -1705,10 +2055,63 @@ class App(QMainWindow):
         self._save_plot(path, 'png', dpi=200)
 
 
+def _check_line_laser_ui(win, path, report):
+    app = QApplication.instance()
+    dataset, = win.model.add_bytes(path.read_bytes(), path.name, name='405 nm 验证样例')
+    win._selected_id = dataset.id
+    results = {}
+    errors = []
+
+    def check_dialog():
+        dialog = app.activeModalWidget()
+        try:
+            assert isinstance(dialog, LineLaserDialog)
+            assert dialog.dataset.currentText() == dataset.name
+            assert dialog.field_step.text() == '0.02' and dialog.pixel_count.text() == '40'
+            dialog.wavelength.setCurrentIndex(dialog.wavelength.findData('0.405 μm'))
+            assert dialog.wavelength.currentText() == '405 nm'
+            default = dialog.evaluation
+            assert math.isclose(default['max_error_pp'], 0.00022, abs_tol=1e-10)
+            assert math.isclose(default['max_error_px'], 0.004356, abs_tol=1e-9)
+            assert default['sampled_segments'] == default['segments'] == 50
+            assert dialog.interval.text() == '0.98–1.00'
+            assert dialog.status.text() == '合格 · 标准 ≤ 0.01 px'
+            assert dialog.grab().save(str(report.with_name('line_laser_405nm.png')))
+            results.update(default)
+
+            dialog.pixel_count.setText('80')
+            assert math.isclose(dialog.evaluation['max_error_px'], 2 * default['max_error_px'])
+            assert dialog.evaluation['max_error_pp'] == default['max_error_pp']
+            assert dialog.interval.text() == '0.98–1.00'
+            dialog.pixel_count.setText('100')
+            assert dialog.status.text().startswith('超限')
+            dialog.field_step.setText('0.05')
+            assert dialog.evaluation['segments'] == 20
+            dialog.field_step.clear()
+            assert dialog.evaluation is None and dialog.pixel_error.text() == '—'
+            dialog.field_step.setText('0.02')
+            dialog.pixel_count.setText('40')
+            assert dialog.status.text().startswith('合格')
+            results['editable_inputs_and_limit'] = True
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            if isinstance(dialog, QDialog):
+                dialog.reject()
+
+    QTimer.singleShot(0, check_dialog)
+    win.line_laser_button.click()
+    if errors:
+        raise errors[0]
+    assert results
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--demo', action='store_true')
     parser.add_argument('--smoke-test')
+    parser.add_argument('--line-laser-test-data', type=Path)
     parser.add_argument('--check-data')
     parser.add_argument('--preview')
     parser.add_argument('--startup-self-test', action='store_true')
@@ -1741,7 +2144,9 @@ def main():
     if args.native_runtime_check:
         from startup_splash import close_startup
         close_startup()
-        data = {'ok': app.platformName() == 'windows' and QFontInfo(app.font()).family() == SERIF_CJK,
+        font_check = (_rendered_font_families(f'0 {VERSION} TXT mm', app.font()) == {SERIF}
+                      and _rendered_font_families('畸变', app.font()) == {SERIF_CJK})
+        data = {'ok': app.platformName() == 'windows' and font_check,
                 'platform': app.platformName(), 'font': QFontInfo(app.font()).family(),
                 'plugin_paths': app.libraryPaths()}
         Path(args.native_runtime_check).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -1849,33 +2254,99 @@ def main():
                 app.processEvents()
                 win.mpl_canvas.draw()
                 assert win.table.rowCount() == 3 and len(win.model.visible_results(win.wave)) == 3
-                assert len(win.ax.get_lines()) == 6
+                assert len(win.ax.get_lines()) == 7
                 assert win.table.columnCount() == 6
+                assert win.table.columnWidth(0) == win.COLS[0][1]
                 assert win.fit_label.text().endswith('%') and any(g in win.fit_grade.text() for g in ('较好', '需关注', '较差'))
                 assert len(win._chart_lines) == 3
+                assert [consistency_grade(value)[0] for value in (.30, 3.16 - 2.65, .510001)] == [
+                    'green', 'yellow', 'red']
+                # Import refreshes the comparison automatically and uses each row's current wave.
+                prior_model = win.model
+                try:
+                    win.model = Collection()
+                    names = ['近焦', '中焦', '远焦']
+                    for index, (value, name) in enumerate(zip((.25, .18, .10), names)):
+                        text = f'Wavelength: 440 nm\nAngle\tDistortion (%)\n0\t0\n10\t{value}\n20\t.6\n'
+                        if index == 2:
+                            text += 'Wavelength: 460 nm\nAngle\tDistortion (%)\n0\t0\n10\t.04\n20\t.6\n'
+                        win.model.add_bytes(text.encode('utf-8'), name + '.txt', name=name)
+                        win.refresh()
+                        if index == 0:
+                            assert win.consistency_result is None and win.consistency_marker is None
+                        else:
+                            assert math.isclose(win.consistency_result['spread_pp'], (.07, .15)[index - 1])
+                    assert [handle.get_label() for handle in win._legend_handles[:3]] == names
+                    win._set_row_wave(win.model.items[-1].id, '0.46 μm')
+                    result = win.consistency_result
+                    assert math.isclose(result['spread_pp'], .21)
+                    assert win.consistency_selection['waves'] == ['0.44 μm', '0.44 μm', '0.46 μm']
+                    assert '460 nm' in win.consistency_label.toolTip()
+                    marked = win.consistency_marker
+                    assert marked.axes is win.ax and marked.get_visible() and len(win.fig.axes) == 1
+                    assert list(marked.get_ydata()) == [result['r'], result['r']]
+                    assert math.isclose(max(marked.get_xdata()) - min(marked.get_xdata()), result['spread_pp'])
+                    win._toggle_legend_item(0)
+                    assert not marked.get_visible() and win.consistency_result is result
+                    win._toggle_legend_item(0)
+                    assert marked.get_visible()
+                    win.model.remove([win.model.items[0].id])
+                    win.refresh()
+                    assert math.isclose(win.consistency_result['spread_pp'], .14)
+                    win.model.remove([win.model.items[0].id])
+                    win.refresh()
+                    assert win.consistency_marker is None and win.consistency_result is None
+                finally:
+                    win.model = prior_model
+                    win.consistency_selection = {}
+                    win.consistency_result = None
+                    win.refresh()
                 first = win.model.items[0].id
                 kpi_widgets = win.findChildren(QLabel, 'kpi_heading')
                 kpi_values = [win.max_label, win.max_grade, win.turn_label, win.turn_grade,
-                              win.fit_label, win.fit_grade]
+                              win.fit_label, win.fit_grade, win.consistency_label, win.consistency_grade]
                 def kpi_geometry():
                     return [(widget.mapTo(win, QPoint(0, 0)).toTuple(),
                              widget.width(), widget.height()) for widget in kpi_widgets]
                 def assert_kpi_centered():
+                    assert len({label.font().pixelSize() for label in kpi_values[::2]}) == 1
+                    assert len({label.font().pixelSize() for label in kpi_values[1::2]}) == 1
                     for heading, num, grade in zip(kpi_widgets, kpi_values[::2], kpi_values[1::2]):
                         left = num.mapTo(win, QPoint(0, 0)).x()
                         right = grade.mapTo(win, QPoint(grade.width(), 0)).x()
-                        center = heading.mapTo(win, QPoint(0, 0)).x() + heading.width() / 2
+                        heading_left = heading.mapTo(win, QPoint(0, 0)).x()
+                        center = heading_left + heading.width() / 2
                         assert abs((left + right) / 2 - center) <= 1
+                        assert heading_left <= left <= right <= heading_left + heading.width()
+                    for number, source in zip(kpi_values[::2], (
+                            win.max_source, win.turn_source, win.fit_source, win.consistency_source)):
+                        row = number.parentWidget().geometry()
+                        assert source.geometry().top() - row.bottom() >= 4
+                        assert source.contentsRect().height() >= QFontMetrics(source.font()).height() + 6
                 kpi_baseline = kpi_geometry()
                 saved_text = [widget.text() for widget in kpi_values]
+                saved_sizes = [widget.font().pixelSize() for widget in kpi_values]
                 assert_kpi_centered()
                 for widget, text in zip(kpi_values,
                                         ['99.99999%', '（超过 1%）', '123', '（超过 2 个）',
-                                         '100.0%', '（需关注）']):
+                                         '100.0%', '（需关注）', '99.99999%', '（需关注）']):
                     widget.setText(text)
                 app.processEvents()
                 assert kpi_geometry() == kpi_baseline
+                assert [widget.font().pixelSize() for widget in kpi_values] == saved_sizes
                 assert_kpi_centered()
+                initial_size = win.size()
+                win.resize(1180, 740)
+                app.processEvents()
+                assert_kpi_centered()
+                win.resize(initial_size)
+                app.processEvents()
+                if win._resize_pending:
+                    from PySide6.QtCore import QEventLoop
+                    resize_events = QEventLoop()
+                    QTimer.singleShot(180, resize_events.quit)
+                    resize_events.exec()
+                assert [widget.font().pixelSize() for widget in kpi_values] == saved_sizes
                 for widget, text in zip(kpi_values, saved_text):
                     widget.setText(text)
                 app.processEvents()
@@ -2044,15 +2515,15 @@ def main():
                     assert (win.max_label.text(), win.turn_label.text(), win.fit_label.text()) == (
                         '1.20000%', '2', '20.0%')
                     assert (win.max_source.text(), win.turn_source.text(), win.fit_source.text()) == (
-                        '来源：600mm', '来源：900mm', '来源：300mm')
-                    assert win.max_grade.text() == '（' + distortion_grade(1.2)[1] + '）'
+                        '来源：600 mm', '来源：900mm', '来源：300')
+                    assert win.max_grade.text() == '（较差）'
                     assert_kpi_colors(1.2, 2, 20)
                     win._selected_id = 'a'
                     win._update_kpi()
                     assert win.kpi_scope.text() == '当前选中：600 mm'
                     assert (win.max_label.text(), win.turn_label.text(), win.fit_label.text()) == (
                         '1.20000%', '0', '5.0%')
-                    assert all(label.text() == '来源：600mm' for label in (
+                    assert all(label.text() == '来源：600 mm' for label in (
                         win.max_source, win.turn_source, win.fit_source))
                     assert_kpi_colors(1.2, 0, 5)
                     # Repeated refreshes must never introduce a gray animation frame.
@@ -2070,7 +2541,7 @@ def main():
                     win._update_kpi()
                     assert win.kpi_scope.text() == '全部数据 · 各项最差'
                     assert win.fit_label.text() == '5.0%'
-                    assert win.fit_source.text() == '来源：600mm'
+                    assert win.fit_source.text() == '来源：600 mm'
                     fixtures[0].visible = False
                     win._update_kpi()
                     assert (win.max_label.text(), win.turn_label.text(), win.fit_label.text()) == (
@@ -2089,17 +2560,21 @@ def main():
                 assert kpi_geometry() == kpi_baseline
                 assert_kpi_centered()
                 small_label = next(label for label in win.findChildren(QLabel) if label.text() == '归一化半径')
-                actual_font = QFontInfo(small_label.font())
                 assert small_label.font().pixelSize() == 16
                 assert small_label.font().weight() == QFont.Weight.Normal
                 assert small_label.font().hintingPreference() == QFont.HintingPreference.PreferNoHinting
                 assert small_label.font().styleStrategy() & QFont.StyleStrategy.PreferAntialias
-                assert actual_font.family() == SERIF_CJK
+                assert _rendered_font_families(small_label.text(), small_label.font()) == {SERIF_CJK}
+                assert _rendered_font_families('来源：300mm', win.max_source.font()) == {SERIF, SERIF_CJK}
+                assert _rendered_font_families('图例 A300mm', win.table.item(0, 1).font()) == {SERIF, SERIF_CJK}
+                assert _rendered_font_families('TXT 0123 nm', dlg2.text_edit.font()) == {SERIF}
                 assert 'Bold' in QFontDatabase.styles(SERIF_CJK)
                 assert 'Medium' in QFontDatabase.styles(SERIF_CJK)
                 headings = win.findChildren(QLabel, 'grade_heading')
-                assert len(headings) == 4
-                assert all(label.font().pixelSize() == 16 and QFontInfo(label.font()).styleName() == 'Medium' for label in headings)
+                assert len(headings) == 5
+                assert all(label.font().pixelSize() == 16 for label in headings)
+                assert all(label.font().weight() == QFont.Weight.Medium for label in headings[:-1])
+                assert headings[-1].font().weight() == QFont.Weight.Normal
                 assert app.font().pixelSize() == 16 and app.font().weight() == QFont.Weight.Normal
                 export_dir = Path(args.smoke_test).resolve().parent / '导出自检'
                 export_dir.mkdir(exist_ok=True)
@@ -2217,10 +2692,11 @@ def main():
                         'table_click_highlight': True,
                         'wavelength_mouse_click': True,
                         'kpi_positions_fixed': True, 'kpi_values_centered': True, 'grade_rows_equal': True,
+                        'kpi_fonts_uniform': True,
                         'independent_worst_kpi': True, 'kpi_source_labels': True,
                         'kpi_grade_colors_immediate': True,
                         'table_selection_reuses_plot': True, 'remark_column_only_rename': True,
-                        'table_blank_click_deselect': True,
+                        'table_blank_click_deselect': True, 'consistency_comparison': True,
                         'selection_36_datasets_callback_ms': round(selection_ms, 2),
                         'legend_toggle_persist': True, 'legend_checkmark_refresh': True,
                         'legend_toggle_only': True,
@@ -2229,11 +2705,17 @@ def main():
                         'bottom_status_text_removed': True,
                         'empty_plot_readout': True,
                         'png_svg_export': True,
-                        'typography': {'chinese_family': actual_font.family(), 'body_px': small_label.font().pixelSize(),
+                        'typography': {
+                                       'chinese_family': next(iter(_rendered_font_families(
+                                           small_label.text(), small_label.font()))),
+                                       'latin_family': next(iter(_rendered_font_families('TXT 0123', app.font()))),
+                                       'body_px': small_label.font().pixelSize(),
                                        'body_weight': int(small_label.font().weight()), 'embedded_bold': True,
                                        'grade_heading_weight': 500, 'embedded_medium': True,
                                        'hinting': small_label.font().hintingPreference().name,
                                        'antialias': 'grayscale'}, 'ok': True}
+                if args.line_laser_test_data:
+                    data['line_laser'] = _check_line_laser_ui(win, args.line_laser_test_data, Path(args.smoke_test))
                 if args.startup_self_test:
                     import builtins
                     splash = getattr(builtins, '_optical_startup_splash', None)
@@ -2268,7 +2750,15 @@ def _register_qt_fonts():
 
 
 def _app_font():
-    return ui_font(SERIF_CJK, 16, QFont.Weight.Normal)
+    return ui_font(16, QFont.Weight.Normal)
+
+
+def _rendered_font_families(text, font):
+    layout = QTextLayout(text, font)
+    layout.beginLayout()
+    layout.createLine()
+    layout.endLayout()
+    return {run.rawFont().familyName() for run in layout.glyphRuns()}
 
 
 if __name__ == '__main__':
@@ -2281,8 +2771,7 @@ if __name__ == '__main__':
         error = traceback.format_exc()
         try:
             if getattr(sys, 'frozen', False):
-                from runtime_cache import user_cache_base
-                log_dir = user_cache_base()
+                log_dir = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'OpticalDistortionEvaluator'
                 log_dir.mkdir(parents=True, exist_ok=True)
             else:
                 log_dir = Path(__file__).resolve().parent

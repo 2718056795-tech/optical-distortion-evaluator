@@ -66,8 +66,12 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(turning_grade(2)[0],'yellow')
 
     def test_distortion_color_boundaries(self):
-        for value,expected in [(0,'green'),(.49999,'green'),(.5,'green'),(.500001,'yellow'),(1,'yellow'),(1.000001,'red')]:
-            self.assertEqual(distortion_grade(value)[0],expected)
+        for values, expected in (
+                ((0, .49999, .5), ('green', '较好')),
+                ((.500001, 1), ('yellow', '需关注')),
+                ((1.000001,), ('red', '较差'))):
+            for value in values:
+                self.assertEqual(distortion_grade(value)[:2], expected)
 
     def test_file_and_paste_same_data(self):
         c=Collection();a=c.add_bytes(SAMPLE.read_bytes(),'300mm.txt')[0]

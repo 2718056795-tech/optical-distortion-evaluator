@@ -3,7 +3,7 @@ from collections import defaultdict
 from pathlib import Path, PureWindowsPath
 import re
 import numpy as np
-from engine import parse_input, fit_curve
+from engine import NORMALIZED_FIELD_HEADER, parse_input, fit_curve
 
 PLACEHOLDER = '双击输入'
 
@@ -30,7 +30,7 @@ def distortion_grade(value):
         return 'green', '较好', '#087647', '#e8f5ed'
     if value <= 1:
         return 'yellow', '需关注', '#9b6800', '#fff3ce'
-    return 'red', '超过 1%', '#bc302b', '#ffedeb'
+    return 'red', '较差', '#bc302b', '#ffedeb'
 
 
 def turning_grade(value):
@@ -47,12 +47,26 @@ def fit_grade(value):
     return 'red','较差','#bc302b','#ffedeb'
 
 
+def consistency_grade(value):
+    # Avoid moving a value exactly on a threshold across it through binary rounding.
+    value = round(value, 12)
+    if value <= 0.30:
+        return 'green', '较好', '#087647', '#e8f5ed'
+    if value <= 0.51:
+        return 'yellow', '需关注', '#9b6800', '#fff3ce'
+    return 'red', '较差', '#bc302b', '#ffedeb'
+
+
 def distance_name(filename, text=''):
     # Only explicit working-distance metadata or an mm-labelled filename is used.
     m = re.search(r'(?:工作距离|working\s*distance)\s*[:：=]?\s*('+r'\d+(?:\.\d+)?'+r')\s*(?:mm|毫米)?',text,re.I)
     if m: return m.group(1)+' mm'
     m = re.search(r'(?<!\d)(\d+(?:\.\d+)?)\s*(?:mm|毫米)',filename,re.I)
     return m.group(1)+' mm' if m else Path(filename).stem
+
+
+def fit_radius_kind(curve):
+    return 'normalized' if curve.first_header == NORMALIZED_FIELD_HEADER else 'angle'
 
 
 def turning_points(curve):
@@ -62,7 +76,7 @@ def turning_points(curve):
     Duplicate radii are averaged for shape recognition, never for fitting.
     """
     first=np.asarray(curve.first,dtype=float)
-    q=np.abs(np.tan(np.deg2rad(first)))
+    q=np.abs(first if fit_radius_kind(curve) == 'normalized' else np.tan(np.deg2rad(first)))
     r=q/max(q) if max(q)>0 else q
     values=np.asarray(curve.raw,dtype=float)*(1 if curve.unit=='percent' else 100)
     pairs={}
@@ -115,7 +129,7 @@ class Dataset:
         if wave not in self.curves: return None
         if wave not in self.cache:
             shape=turning_points(self.curves[wave]);terms=3 if shape['count']>=2 else 2
-            result=fit_curve(self.curves[wave], method='curve',radius='angle',terms=terms)
+            result=fit_curve(self.curves[wave], method='curve',radius=fit_radius_kind(self.curves[wave]),terms=terms)
             result['turns']=shape
             self.cache[wave]=result
         return self.cache[wave]
@@ -131,27 +145,48 @@ class Collection:
 
     def add_bytes(self, blob, filename, name=None, unit_choices=None):
         curves=parse_input(blob,filename,unit_choices=unit_choices)
-        buckets=[]
-        counts=defaultdict(int)
+        groups = {}
+        counts = defaultdict(int)
         for c in curves:
-            i=counts[c.wavelength]
-            counts[c.wavelength]+=1
-            while len(buckets)<=i: buckets.append({})
-            buckets[i][c.wavelength]=c
+            position = (c.position_number, c.position_name)
+            buckets = groups.setdefault(position, [])
+            key = (position, c.wavelength)
+            i = counts[key]
+            counts[key] += 1
+            while len(buckets) <= i:
+                buckets.append({})
+            buckets[i][c.wavelength] = c
         # Do not change collection if any dataset cannot be evaluated.
-        for bucket in buckets:
-            for c in bucket.values():
-                shape=turning_points(c)
-                fit_curve(c,radius='angle',terms=3 if shape['count']>=2 else 2)
+        for buckets in groups.values():
+            for bucket in buckets:
+                for c in bucket.values():
+                    shape=turning_points(c)
+                    fit_curve(c,radius=fit_radius_kind(c),terms=3 if shape['count']>=2 else 2)
         text=decode_text(blob)
         if not name:
             name=distance_or_placeholder(distance_name(filename,text))
         added=[]
-        for i,bucket in enumerate(buckets):
-            self.serial+=1
-            label=name if len(buckets)==1 else f'{name} / 第{i+1}组'
-            dataset=Dataset(str(self.serial),label,filename,bucket,lens_name=zmx_name(text))
-            self.items.append(dataset);added.append(dataset)
+        total = sum(len(buckets) for buckets in groups.values())
+        title_counts = defaultdict(int)
+        for _, title in groups:
+            title_counts[title] += 1
+        for (position_number, position_name), buckets in groups.items():
+            for i, bucket in enumerate(buckets):
+                if total == 1:
+                    label = name
+                elif position_number:
+                    suffix = position_name or f'POSITION {position_number}'
+                    if position_name and title_counts[position_name] > 1:
+                        suffix += f' (POSITION {position_number})'
+                    if len(buckets) > 1:
+                        suffix += f' / 第{i+1}组'
+                    label = f'{name} / {suffix}'
+                else:
+                    label = f'{name} / 第{len(added)+1}组'
+                self.serial += 1
+                dataset = Dataset(str(self.serial), label, filename, bucket, lens_name=zmx_name(text))
+                self.items.append(dataset)
+                added.append(dataset)
         return added
 
     def add_text(self,text,name,unit_choices=None):
